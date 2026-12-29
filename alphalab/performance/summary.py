@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+from IPython.display import display
 
 from .metrics import (
     annualized_return,
@@ -68,18 +69,19 @@ def performance_summary(
     returns: pd.Series | pd.DataFrame,
     periods_per_year: int = 250,
     risk_free: float = 0.0,
+    show: bool = False,
 ) -> pd.Series | pd.DataFrame:
     """
 
     """
     if isinstance(returns, pd.Series):
-        return _single_performance_summary(
+        res = _single_performance_summary(
             returns,
             periods_per_year=periods_per_year,
             risk_free=risk_free,
-        )
+        ).to_frame().T
 
-    if isinstance(returns, pd.DataFrame):
+    elif isinstance(returns, pd.DataFrame):
         summaries = {
             col: _single_performance_summary(
                 returns[col],
@@ -89,6 +91,15 @@ def performance_summary(
             for col in returns.columns
         }
 
-        return pd.DataFrame(summaries).T
-
-    raise TypeError("returns must be a pandas Series or DataFrame.")
+        res = pd.DataFrame(summaries).T
+    else:
+        raise TypeError("returns must be a pandas Series or DataFrame.")
+    
+    if show:
+        display(
+            res.style
+            .format("{:.2%}", subset=["区间收益", "年化收益率", "年化波动率", "最大回撤", "胜率"])\
+            .format("{:.2f}", subset=["夏普比率", "卡玛比率", "盈亏比"])
+        )
+    else:
+        return res

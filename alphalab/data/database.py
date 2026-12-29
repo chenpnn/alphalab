@@ -610,7 +610,7 @@ class FactorDuckDB(DuckDBBase):
             codes=codes,
             start_date=start_date,
             end_date=end_date,
-            drop_all_null=True,
+            drop_all_null=False,
         )
 
         if df.empty:

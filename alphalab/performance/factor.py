@@ -1,310 +1,302 @@
+from dataclasses import dataclass
+
 import numpy as np
 import pandas as pd
 
+from ..backtest import run_backtest
+from .summary import performance_summary
 
-def calc_forward_returns(
-    df_comp_price: pd.DataFrame,
-    forward_days: int = 1,
+
+@dataclass
+class FactorEvaluationResult:
+    """Outputs from a complete factor evaluation."""
+
+    group_returns: pd.DataFrame
+    group_nav: pd.DataFrame
+    long_short_returns: pd.Series
+    rank_ic: pd.DataFrame
+    rank_ic_summary: pd.DataFrame
+    turnover: pd.DataFrame
+    turnover_summary: pd.Series
+    performance: pd.DataFrame
+
+
+def _normalize_wide_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    df = frame.copy()
+    df.index = pd.to_datetime(df.index)
+    df = df.sort_index()
+    df.columns = df.columns.astype(str)
+    return df
+
+
+def _check_date_coverage(
+    name: str,
+    index: pd.Index,
+    required_dates: pd.DatetimeIndex,
+) -> None:
+    data_dates = pd.DatetimeIndex(pd.to_datetime(index))
+    missing_dates = required_dates.difference(data_dates)
+    if len(missing_dates) > 0:
+        preview = [x.strftime("%Y-%m-%d") for x in missing_dates[:5]]
+        raise ValueError(f"{name} missing required dates: {preview}")
+
+
+def calc_future_returns(
+    df_open_wide: pd.DataFrame,
+    df_close_wide: pd.DataFrame,
+) -> dict[str, pd.DataFrame]:
+    """Calculate forward-return matrices for factor RankIC analysis."""
+    open_price = _normalize_wide_frame(df_open_wide)
+    close_price = _normalize_wide_frame(df_close_wide)
+    common_cols = open_price.columns.intersection(close_price.columns)
+    common_index = open_price.index.intersection(close_price.index)
+    open_price = open_price.reindex(index=common_index, columns=common_cols)
+    close_price = close_price.reindex(index=common_index, columns=common_cols)
+
+    return {
+        "隔夜": open_price.shift(-1) / close_price - 1.0,
+        "日内": close_price.shift(-1) / open_price.shift(-1) - 1.0,
+        "日间-1D": close_price.shift(-1) / close_price - 1.0,
+        "日间-5D": close_price.shift(-5) / close_price - 1.0,
+        "日间-20D": close_price.shift(-20) / close_price - 1.0,
+    }
+
+
+def rank_ic_analysis(
+    df_fct_wide: pd.DataFrame,
+    df_open_wide: pd.DataFrame,
+    df_close_wide: pd.DataFrame,
+    df_can_trade: pd.DataFrame | None = None,
+    *,
+    start_date: str | pd.Timestamp,
+    end_date: str | pd.Timestamp,
+    period: str = "D",
+    min_samples: int = 30,
 ) -> pd.DataFrame:
-    """
-    Calculate forward returns from wide price data.
+    """Calculate RankIC on calendar-derived rebalance dates."""
+    from ..calendar import TDays
 
-    forward_return[t] = price[t + forward_days] / price[t] - 1
-    """
-    if forward_days <= 0:
-        raise ValueError("forward_days must be positive.")
+    start = pd.Timestamp(start_date)
+    end = pd.Timestamp(end_date)
+    if start > end:
+        raise ValueError("start_date must be earlier than or equal to end_date")
 
-    price = df_comp_price.copy()
-    price.index = pd.to_datetime(price.index)
-    price = price.sort_index()
-    price.columns = price.columns.astype(str)
+    fct = _normalize_wide_frame(df_fct_wide)
+    open_price = _normalize_wide_frame(df_open_wide)
+    close_price = _normalize_wide_frame(df_close_wide)
 
-    return price.shift(-forward_days) / price - 1
+    dates = TDays().tdays(start, end, period=period)
+    dates = pd.DatetimeIndex(dates)
+    _check_date_coverage("factor data", fct.index, dates)
+    _check_date_coverage("open price data", open_price.index, dates)
+    _check_date_coverage("close price data", close_price.index, dates)
+
+    future_returns = calc_future_returns(open_price, close_price)
+    can_trade_data = None if df_can_trade is None else _normalize_wide_frame(df_can_trade)
+
+    result = {}  # 隔夜、日内、日间-1D、日间-5D、日间-20D
+    for name, ret in future_returns.items():
+        common_cols = fct.columns.intersection(ret.columns)
+        common_dates = dates.intersection(fct.index).intersection(ret.index)
+        if common_dates.empty or common_cols.empty:
+            result[name] = pd.Series(dtype=float)
+            continue
+
+        x = fct.reindex(index=common_dates, columns=common_cols)
+        y = ret.reindex(index=common_dates, columns=common_cols)
+        if can_trade_data is None:
+            can_trade = pd.DataFrame(True, index=common_dates, columns=common_cols)
+        else:
+            _check_date_coverage("can_trade data", can_trade_data.index, common_dates)
+            can_trade = can_trade_data.reindex(index=common_dates, columns=common_cols).fillna(False)
+
+        valid = x.notna() & y.notna() & can_trade
+        valid_count = valid.sum(axis=1)
+        rank_ic = x.where(valid).corrwith(y.where(valid), axis=1, method="spearman")
+        result[name] = rank_ic.where(valid_count >= min_samples)
+
+    return pd.DataFrame(result).reindex(dates)
 
 
-def calc_forward_returns_long(
-    df_comp_price: pd.DataFrame,
-    forward_days: int = 1,
+def rank_ic_summary(rank_ic: pd.DataFrame | pd.Series) -> pd.DataFrame | pd.Series:
+    """Summarize RankIC statistics."""
+    if isinstance(rank_ic, pd.Series):
+        x = rank_ic.dropna()
+        std = x.std()
+        return pd.Series(
+            {
+                "RankIC 均值": x.mean(),
+                "RankIC 标准差": std,
+                "RankICIR": x.mean() / std if std != 0 else np.nan,
+                "RankIC 胜率": (x > 0).mean() if not x.empty else np.nan,
+                "RankIC T值": x.mean() / (std / np.sqrt(len(x))) if std != 0 else np.nan,
+                "RankIC 偏度": x.skew(),
+                "RankIC 峰度": x.kurt(),
+                "有效期数": len(x),
+            }
+        )
+    return pd.DataFrame({col: rank_ic_summary(rank_ic[col]) for col in rank_ic}).T
+
+
+def group_portfolio_backtest(
+    df_fct_wide: pd.DataFrame,
+    df_close_wide: pd.DataFrame,
+    df_can_trade: pd.DataFrame | None = None,
     *,
-    date_col: str = "date",
-    code_col: str = "code",
-    return_col: str = "forward_return",
-) -> pd.Series:
-    """
-    Calculate forward returns and return a Series indexed by date and code.
-    """
-    forward_returns = calc_forward_returns(
-        df_comp_price,
-        forward_days=forward_days,
-    )
+    start_date: str | pd.Timestamp,
+    end_date: str | pd.Timestamp,
+    period: str = "D",
+    num_groups: int = 10,
+    min_samples: int = 30,
+    high_factor_good: bool = True,
+    periods_per_year: int = 250,
+    cost_rate: float = 0.0,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Build group target weights and run grouped backtests."""
+    from ..calendar import TDays
 
-    forward_returns = forward_returns.stack(dropna=True)
-    forward_returns.index.names = [date_col, code_col]
-    forward_returns.name = return_col
+    if num_groups <= 1:
+        raise ValueError("num_groups must be greater than 1")
 
-    return forward_returns
+    start = pd.Timestamp(start_date)
+    end = pd.Timestamp(end_date)
+    if start > end:
+        raise ValueError("start_date must be earlier than or equal to end_date")
 
-
-def prepare_factor_data(
-    df_fct: pd.DataFrame,
-    df_comp_price: pd.DataFrame,
-    *,
-    forward_days: int = 1,
-    date_col: str = "date",
-    code_col: str = "code",
-    factor_col: str = "factor",
-) -> pd.DataFrame:
-    """
-    Join long-form factor data with future returns.
-
-    Returns
-    -------
-    pd.DataFrame
-        DataFrame indexed by date and code, with columns:
-        - factor
-        - forward_return
-    """
-    required_cols = {date_col, code_col, factor_col}
-    missing_cols = required_cols - set(df_fct.columns)
-    if missing_cols:
-        raise ValueError(f"df_fct missing columns: {sorted(missing_cols)}")
-
-    factor = df_fct[[date_col, code_col, factor_col]].copy()
-    factor[date_col] = pd.to_datetime(factor[date_col])
-    factor[code_col] = factor[code_col].astype(str)
-
-    factor = (
-        factor.groupby([date_col, code_col], as_index=False)[factor_col]
-        .mean()
-        .set_index([date_col, code_col])
-        .sort_index()
-        .rename(columns={factor_col: "factor"})
-    )
-
-    forward_returns = calc_forward_returns_long(
-        df_comp_price,
-        forward_days=forward_days,
-        date_col=date_col,
-        code_col=code_col,
-        return_col="forward_return",
-    )
-
-    data = factor.join(forward_returns, how="inner")
-    return data.dropna(subset=["factor", "forward_return"])
-
-
-def calc_ic(
-    df_fct: pd.DataFrame,
-    df_comp_price: pd.DataFrame,
-    *,
-    forward_days: int = 1,
-    method: str = "pearson",
-    min_periods: int = 30,
-    date_col: str = "date",
-    code_col: str = "code",
-    factor_col: str = "factor",
-) -> pd.Series:
-    """
-    Calculate cross-sectional IC by date.
-    """
-    data = prepare_factor_data(
-        df_fct,
-        df_comp_price,
-        forward_days=forward_days,
-        date_col=date_col,
-        code_col=code_col,
-        factor_col=factor_col,
-    )
-
-    if data.empty:
-        return pd.Series(dtype=float, name=f"ic_{forward_days}d")
-
-    grouped = data.groupby(level=date_col)
-    valid_count = grouped.size()
-    ic = grouped.apply(
-        lambda x: x["factor"].corr(x["forward_return"], method=method)
-    )
-    ic = ic.where(valid_count >= min_periods)
-
-    return ic.rename(f"ic_{forward_days}d")
-
-
-def calc_rank_ic(
-    df_fct: pd.DataFrame,
-    df_comp_price: pd.DataFrame,
-    *,
-    forward_days: int = 1,
-    min_periods: int = 30,
-    date_col: str = "date",
-    code_col: str = "code",
-    factor_col: str = "factor",
-) -> pd.Series:
-    """
-    Calculate cross-sectional RankIC by date.
-    """
-    return calc_ic(
-        df_fct,
-        df_comp_price,
-        forward_days=forward_days,
-        method="spearman",
-        min_periods=min_periods,
-        date_col=date_col,
-        code_col=code_col,
-        factor_col=factor_col,
-    )
-
-
-def quantile_returns(
-    df_fct: pd.DataFrame,
-    df_comp_price: pd.DataFrame,
-    *,
-    forward_days: int = 1,
-    n_quantiles: int = 5,
-    min_periods: int = 30,
-    date_col: str = "date",
-    code_col: str = "code",
-    factor_col: str = "factor",
-) -> pd.DataFrame:
-    """
-    Calculate average forward return by factor quantile for each date.
-    """
-    data = prepare_factor_data(
-        df_fct,
-        df_comp_price,
-        forward_days=forward_days,
-        date_col=date_col,
-        code_col=code_col,
-        factor_col=factor_col,
-    )
-
-    if data.empty:
-        return pd.DataFrame()
-
-    min_count = max(min_periods, n_quantiles)
-    valid_count = data.groupby(level=date_col)["factor"].transform("count")
-    data = data.loc[valid_count >= min_count].copy()
-
-    if data.empty:
-        return pd.DataFrame()
-
-    data["quantile"] = data.groupby(level=date_col)["factor"].transform(
-        lambda x: pd.qcut(
-            x,
-            q=n_quantiles,
-            labels=False,
-            duplicates="drop",
+    fct = _normalize_wide_frame(df_fct_wide)
+    price = _normalize_wide_frame(df_close_wide).loc[:end]
+    td = TDays()
+    dates = pd.DatetimeIndex(
+        td.tdays(
+            start,
+            end,
+            period=period,
+            date_rule="last",
         )
     )
+    if dates.empty:
+        raise ValueError("calendar rebalance dates are empty")
 
-    qret = (
-        data.dropna(subset=["quantile"])
-        .groupby([pd.Grouper(level=date_col), "quantile"])["forward_return"]
-        .mean()
-        .unstack("quantile")
-    )
+    trading_dates = pd.DatetimeIndex(td.tdays(start, end, period="D"))
+    _check_date_coverage("factor data", fct.index, dates)
+    _check_date_coverage("price data", price.index, trading_dates)
 
-    qret.columns = [f"Q{int(col) + 1}" for col in qret.columns]
-    qret.index.name = date_col
+    common_cols = price.columns.intersection(fct.columns)
+    if common_cols.empty:
+        raise ValueError("factor and price data have no common codes")
 
-    return qret
+    fct = fct.reindex(index=dates, columns=common_cols)
+    price = price.reindex(columns=common_cols)
+
+    if df_can_trade is None:
+        can_trade = pd.DataFrame(True, index=price.index, columns=common_cols)
+    else:
+        can_trade = _normalize_wide_frame(df_can_trade)
+        _check_date_coverage("can_trade data", can_trade.index, dates)
+        can_trade = can_trade.reindex(index=price.index, columns=common_cols)
+    can_trade = can_trade.fillna(False)
+    can_trade_rebal = can_trade.reindex(dates).fillna(False)
+
+    rank = fct.rank(axis=1, method="first", pct=True)
+    group_returns = {}
+    group_nav = {}
+    turnover = {}
+
+    for group in range(1, num_groups + 1):
+        lower = (group - 1) / num_groups
+        upper = group / num_groups
+        selected = (rank > lower) & (rank <= upper) & can_trade_rebal
+        selected = selected.where(selected.sum(axis=1) >= min_samples, False)
+
+        target_w = selected.astype(float).div(selected.sum(axis=1), axis=0)
+        col = f"G{group}"
+
+        df_wgt = (
+            target_w.rename_axis(index="date", columns="code")
+            .stack()
+            .rename("weight")
+            .reset_index()
+        )
+        df_wgt = df_wgt.loc[df_wgt["weight"] != 0.0]
+        if df_wgt.empty:
+            raise ValueError(f"{col} cannot form a portfolio with the given min_samples")
+
+        bt_result = run_backtest(
+            df_wgt,
+            price,
+            start_date=dates.min(),
+            end_date=end,
+            cost_rate=cost_rate,
+            normalize=True,
+        )
+        group_returns[col] = bt_result.returns
+        group_nav[col] = bt_result.nav
+        turnover[col] = bt_result.turnover
+
+    group_returns = pd.DataFrame(group_returns)
+    group_nav = pd.DataFrame(group_nav)
+    turnover = pd.DataFrame(turnover)
+    if group_returns.empty:
+        raise ValueError("no group portfolio can be formed with the given min_samples")
+    if group_returns.isna().any().any():
+        raise ValueError("group backtest returns contain NaN; check weights or price data")
+
+    top_col = f"G{num_groups}" if high_factor_good else "G1"
+    bottom_col = "G1" if high_factor_good else f"G{num_groups}"
+    group_returns["LongShort"] = group_returns[top_col] - group_returns[bottom_col]
+
+    group_nav["LongShort"] = (1.0 + group_returns["LongShort"]).cumprod()
+    performance = performance_summary(group_returns, periods_per_year=periods_per_year)
+    return group_returns, group_nav, turnover, performance
 
 
-def long_short_returns(
-    df_fct: pd.DataFrame,
-    df_comp_price: pd.DataFrame,
+def evaluate_factor(
+    df_fct_wide: pd.DataFrame,
+    df_open_wide: pd.DataFrame,
+    df_close_wide: pd.DataFrame,
+    df_can_trade: pd.DataFrame | None = None,
     *,
-    forward_days: int = 1,
-    n_quantiles: int = 5,
-    min_periods: int = 30,
-    date_col: str = "date",
-    code_col: str = "code",
-    factor_col: str = "factor",
-) -> pd.Series:
-    """
-    Calculate top-minus-bottom quantile forward returns.
-    """
-    qret = quantile_returns(
-        df_fct,
-        df_comp_price,
-        forward_days=forward_days,
-        n_quantiles=n_quantiles,
-        min_periods=min_periods,
-        date_col=date_col,
-        code_col=code_col,
-        factor_col=factor_col,
+    start_date: str | pd.Timestamp,
+    end_date: str | pd.Timestamp,
+    period: str = "D",
+    num_groups: int = 10,
+    min_samples: int = 30,
+    high_factor_good: bool = True,
+    periods_per_year: int = 250,
+    cost_rate: float = 0.0,
+) -> FactorEvaluationResult:
+    """Run RankIC, grouped backtest, turnover, and performance analysis."""
+    group_returns, group_nav, turnover, performance = group_portfolio_backtest(
+        df_fct_wide,
+        df_close_wide,
+        df_can_trade=df_can_trade,
+        start_date=start_date,
+        end_date=end_date,
+        period=period,
+        num_groups=num_groups,
+        min_samples=min_samples,
+        high_factor_good=high_factor_good,
+        periods_per_year=periods_per_year,
+        cost_rate=cost_rate,
+    )
+    rank_ic = rank_ic_analysis(
+        df_fct_wide,
+        df_open_wide,
+        df_close_wide,
+        df_can_trade=df_can_trade,
+        start_date=start_date,
+        end_date=end_date,
+        period=period,
+        min_samples=min_samples,
     )
 
-    top_col = f"Q{n_quantiles}"
-    if qret.empty or "Q1" not in qret or top_col not in qret:
-        return pd.Series(dtype=float, name=f"long_short_{forward_days}d")
-
-    return (qret[top_col] - qret["Q1"]).rename(f"long_short_{forward_days}d")
-
-
-def factor_summary(
-    df_fct: pd.DataFrame,
-    df_comp_price: pd.DataFrame,
-    *,
-    forward_days: int = 1,
-    n_quantiles: int = 5,
-    min_periods: int = 30,
-    date_col: str = "date",
-    code_col: str = "code",
-    factor_col: str = "factor",
-) -> pd.Series:
-    """
-    Summarize IC, RankIC, and long-short factor performance.
-    """
-    ic = calc_ic(
-        df_fct,
-        df_comp_price,
-        forward_days=forward_days,
-        min_periods=min_periods,
-        date_col=date_col,
-        code_col=code_col,
-        factor_col=factor_col,
-    )
-    rank_ic = calc_rank_ic(
-        df_fct,
-        df_comp_price,
-        forward_days=forward_days,
-        min_periods=min_periods,
-        date_col=date_col,
-        code_col=code_col,
-        factor_col=factor_col,
-    )
-    long_short = long_short_returns(
-        df_fct,
-        df_comp_price,
-        forward_days=forward_days,
-        n_quantiles=n_quantiles,
-        min_periods=min_periods,
-        date_col=date_col,
-        code_col=code_col,
-        factor_col=factor_col,
-    )
-
-    ic_std = ic.std()
-    rank_ic_std = rank_ic.std()
-    long_short_std = long_short.std()
-
-    return pd.Series(
-        {
-            "ic_mean": ic.mean(),
-            "ic_std": ic_std,
-            "ic_ir": ic.mean() / ic_std if ic_std != 0 else np.nan,
-            "rank_ic_mean": rank_ic.mean(),
-            "rank_ic_std": rank_ic_std,
-            "rank_ic_ir": (
-                rank_ic.mean() / rank_ic_std if rank_ic_std != 0 else np.nan
-            ),
-            "long_short_mean": long_short.mean(),
-            "long_short_std": long_short_std,
-            "long_short_ir": (
-                long_short.mean() / long_short_std
-                if long_short_std != 0
-                else np.nan
-            ),
-            "long_short_win_rate": (long_short > 0).mean(),
-        }
+    return FactorEvaluationResult(
+        group_returns=group_returns,
+        group_nav=group_nav,
+        long_short_returns=group_returns["LongShort"],
+        rank_ic=rank_ic,
+        rank_ic_summary=rank_ic_summary(rank_ic),
+        turnover=turnover,
+        turnover_summary=turnover.mean().rename("turnover_mean"),
+        performance=performance,
     )

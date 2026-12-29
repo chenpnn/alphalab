@@ -1,4 +1,11 @@
-from .factor import calc_ic, calc_rank_ic, long_short_returns, quantile_returns
+from .factor import (
+    FactorEvaluationResult,
+    calc_future_returns,
+    evaluate_factor,
+    group_portfolio_backtest,
+    rank_ic_analysis,
+    rank_ic_summary,
+)
 from .metrics import (
     annualized_return,
     annualized_volatility,
@@ -19,8 +26,10 @@ __all__ = [
     "win_rate",
     "profit_loss_ratio",
     "performance_summary",
-    "calc_ic",
-    "calc_rank_ic",
-    "quantile_returns",
-    "long_short_returns",
+    "FactorEvaluationResult",
+    "calc_future_returns",
+    "rank_ic_analysis",
+    "rank_ic_summary",
+    "group_portfolio_backtest",
+    "evaluate_factor",
 ]
